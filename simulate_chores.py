@@ -6,7 +6,7 @@ USER_NAMES = {
     "U0AN4FD067K": "Pab",
     "U0ATA3JK24X": "Josie",
     "U0AU4DWH2V7": "Kika",
-    "daria": "Daria"
+    "britu": "Britu"
 }
 
 def run_simulation(weeks=52):
@@ -16,7 +16,7 @@ def run_simulation(weeks=52):
             uid: {
                 "name": name,
                 "bathroom_type": "downstairs" if name == "Pab" else "upstairs",
-                "is_slack_member": False if uid == "daria" else True
+                "is_slack_member": False if uid == "britu" else True
             }
             for uid, name in USER_NAMES.items()
         }

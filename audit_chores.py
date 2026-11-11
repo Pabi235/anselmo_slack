@@ -63,10 +63,10 @@ def classify_replies_with_ai(thread_text, user_ids, current_week, ledger=None):
 
     INSTRUCTIONS:
     1. For each User ID, determine if they completed their chore.
-    2. Look for messages from that user, or messages from other housemates mentioning that user by ID or by name (e.g. "Daria cleaned the kitchen" or "Daria did it").
+    2. Look for messages from that user, or messages from other housemates mentioning that user by ID or by name (e.g. "Britu cleaned the kitchen" or "Britu did it").
     3. Accept "done", "finished", "I did the [zone]", "cleaned", and even "forgot to text but I did it".
     4. Ignore year typos (e.g., if they say 2020 but it is 2026).
-    5. Return a JSON object where the keys are the EXACT User IDs (e.g., "U0AN4FD067K", "daria") and the values are either "completed" or "not_done".
+    5. Return a JSON object where the keys are the EXACT User IDs (e.g., "U0AN4FD067K", "britu") and the values are either "completed" or "not_done".
 
     Output ONLY the JSON.
     """

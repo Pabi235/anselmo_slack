@@ -162,7 +162,7 @@ def ensure_user_state(ledger):
             udata["bathroom_type"] = "downstairs" if uid == "U0AN4FD067K" else "upstairs"
 
         if "is_slack_member" not in udata:
-            # Default to True for Slack IDs (e.g. U0AN4FD067K), False for non-Slack members (e.g. daria)
+            # Default to True for Slack IDs (e.g. U0AN4FD067K), False for non-Slack members (e.g. britu)
             udata["is_slack_member"] = str(uid).startswith("U") and len(str(uid)) >= 9
 
         if "upstairs_bathroom_count" not in udata:
