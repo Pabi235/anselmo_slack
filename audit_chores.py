@@ -16,8 +16,7 @@ client = WebClient(token=SLACK_BOT_TOKEN)
 # Initialize Gemini with the new SDK
 if GEMINI_API_KEY:
     ai_client = genai.Client(api_key=GEMINI_API_KEY)
-    # Using the 2.5 Pro model as requested and available in your list
-    model_id = "gemini-2.5-pro"
+    model_id = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
 else:
     ai_client = None
 
@@ -72,16 +71,21 @@ def classify_replies_with_ai(thread_text, user_ids, current_week, ledger=None):
     """
 
     try:
-        print(f"--- Sending to Gemini ---\nUsers: {user_ids}\n---")
+        print(f"--- Sending to Gemini ({model_id}) ---\nUsers: {user_ids}\n---")
         response = ai_client.models.generate_content(
             model=model_id,
-            contents=prompt
+            contents=prompt,
+            config={"response_mime_type": "application/json"},
         )
-        print(f"--- Gemini Response ---\n{response.text}\n---")
+        raw_text = (response.text or "").strip()
+        print(f"--- Gemini Response ---\n{raw_text}\n---")
 
-        json_match = re.search(r'\{.*\}', response.text, re.DOTALL)
-        if json_match:
-            return json.loads(json_match.group(0))
+        try:
+            return json.loads(raw_text)
+        except json.JSONDecodeError:
+            json_match = re.search(r'\{[\s\S]*\}', raw_text)
+            if json_match:
+                return json.loads(json_match.group(0))
     except Exception as e:
         print(f"❌ Gemini Error: {e}")
         if "404" in str(e):

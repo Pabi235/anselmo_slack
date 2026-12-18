@@ -29,9 +29,15 @@ client = WebClient(token=SLACK_BOT_TOKEN)
 
 if GEMINI_API_KEY:
     ai_client = genai.Client(api_key=GEMINI_API_KEY)
-    model_id = "gemini-2.5-pro"
+    model_id = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
 else:
     ai_client = None
+    model_id = None
+
+AWAY_KEYWORDS = (
+    "away", "gone", "out of town", "holiday", "vacation",
+    "travel", "traveling", "travelling", "visiting", "flying", "trip"
+)
 
 def get_calendar_id():
     if not CALENDAR_URL: return None
@@ -40,52 +46,192 @@ def get_calendar_id():
         return match.group(1).replace('%40', '@')
     return None
 
-def discover_absences_with_ai(ledger):
-    if not ai_client: return
-    calendar_id = get_calendar_id()
-    if not calendar_id: return
+def parse_absences_fallback(messages, ledger):
+    """Regex/keyword fallback for explicit YYYY-MM-DD date ranges when Gemini is unavailable."""
+    print("💡 [Discovery] Using fallback regex/keyword absence parser...")
+    absences = []
+    users = ledger.get("users", {})
 
-    print("🔍 [Discovery] Scanning Slack for new absence mentions...")
-    one_week_ago = (datetime.datetime.now() - datetime.timedelta(days=7)).timestamp()
-    try:
-        res = client.conversations_history(channel=CHANNEL_ID, oldest=one_week_ago)
-        messages = res.get("messages", [])
-        if not messages: return
-        thread_text = "\n".join([f"<@{m.get('user')}>: {m.get('text')}" for m in messages])
-    except Exception as e:
-        print(f"❌ Slack Error: {e}")
+    for msg in messages:
+        text = msg.get("text") or ""
+        lower = text.lower()
+        if not any(kw in lower for kw in AWAY_KEYWORDS):
+            continue
+
+        dates = re.findall(r'\b(\d{4}-\d{2}-\d{2})\b', text)
+        if len(dates) < 2:
+            continue
+
+        try:
+            d1 = datetime.date.fromisoformat(dates[0])
+            d2 = datetime.date.fromisoformat(dates[1])
+        except ValueError:
+            continue
+
+        start_d, end_d = (d1, d2) if d1 <= d2 else (d2, d1)
+        if start_d == end_d:
+            end_d = start_d + datetime.timedelta(days=1)
+
+        # Prefer a housemate explicitly named in the message (e.g. "Britu is away..."), else the sender
+        matched_uid = None
+        for uid, udata in users.items():
+            name = (udata.get("name") or "").strip()
+            if name and re.search(rf'\b{re.escape(name.lower())}\b', lower):
+                matched_uid = uid
+                break
+
+        if not matched_uid:
+            sender = msg.get("user")
+            if sender in users:
+                matched_uid = sender
+
+        if not matched_uid:
+            continue
+
+        is_sublet = "sublet" in lower or "guest" in lower
+        absences.append({
+            "user_id": matched_uid,
+            "name": users[matched_uid]["name"],
+            "start": start_d.isoformat(),
+            "end": end_d.isoformat(),
+            "sublet": is_sublet,
+            "thread_ts": msg.get("thread_ts") or msg.get("ts"),
+        })
+
+    return absences
+
+def _fetch_recent_human_messages(lookback_days=14):
+    """Fetches top-level messages and their thread replies from the last lookback_days, excluding bots."""
+    oldest = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=lookback_days)).timestamp()
+    res = client.conversations_history(channel=CHANNEL_ID, oldest=oldest)
+    top_messages = res.get("messages", [])
+    collected = []
+
+    for m in top_messages:
+        is_bot = bool(m.get("bot_id")) or m.get("subtype") == "bot_message"
+        if not is_bot and m.get("user") and m.get("text"):
+            collected.append(m)
+
+        # Also inspect thread replies (including replies under bot chore posts)
+        if m.get("reply_count", 0) > 0 and m.get("ts"):
+            try:
+                rep_res = client.conversations_replies(channel=CHANNEL_ID, ts=m["ts"], oldest=oldest)
+                for r in rep_res.get("messages", [])[1:]:
+                    r_is_bot = bool(r.get("bot_id")) or r.get("subtype") == "bot_message"
+                    if not r_is_bot and r.get("user") and r.get("text"):
+                        collected.append(r)
+            except Exception as e:
+                print(f"⚠️ [Discovery] Could not fetch replies for thread {m['ts']}: {e}")
+
+    return collected
+
+def discover_absences_with_ai(ledger):
+    calendar_id = get_calendar_id()
+    if not calendar_id:
+        print("⚠️ [Discovery] No valid ICAL_URL / calendar_id configured. Skipping absence discovery.")
         return
 
-    user_context = ", ".join([f"{u['name']} (ID: {uid})" for uid, u in ledger["users"].items()])
-    today_str = datetime.date.today().strftime("%Y-%m-%d")
-    
-    prompt = f"""
-    Identify anyone mentioned as away/out/on holiday for the COMING WEEK or longer.
-    Today: {today_str}. Housemates: {user_context}.
-    Messages: {thread_text}
-    Return JSON list: [{{"user_id": "...", "name": "...", "start": "YYYY-MM-DD", "end": "YYYY-MM-DD", "sublet": bool}}]
-    """
+    print(f"🔍 [Discovery] Scanning Slack (last 14 days, including threads) for absence mentions...")
+    try:
+        messages = _fetch_recent_human_messages(lookback_days=14)
+    except Exception as e:
+        print(f"❌ Slack Error during absence discovery: {e}")
+        return
+
+    if not messages:
+        print("ℹ️ [Discovery] No human Slack messages found in the lookback window.")
+        return
+
+    new_absences = None
+    if ai_client:
+        thread_text = "\n".join([f"[ts:{m.get('thread_ts') or m.get('ts')}] <@{m.get('user')}>: {m.get('text')}" for m in messages])
+        user_context = ", ".join([f"{u['name']} (ID: {uid})" for uid, u in ledger["users"].items()])
+        today_str = datetime.date.today().strftime("%Y-%m-%d")
+
+        prompt = f"""
+        Identify anyone mentioned as currently away, or going away/out/on holiday/vacation/traveling, overlapping today or the next 60 days.
+        Today: {today_str}. Housemates: {user_context}.
+        Messages:
+        {thread_text}
+
+        Return a JSON list of objects: [{{"user_id": "...", "name": "...", "start": "YYYY-MM-DD", "end": "YYYY-MM-DD", "sublet": bool, "thread_ts": "..."}}]
+        Use the exact housemate name and ID from the list above. Use the ts value in brackets for thread_ts.
+        If nobody is mentioned as away, return [].
+        """
+        try:
+            print(f"🤖 [Discovery] Querying Gemini ({model_id})...")
+            response = ai_client.models.generate_content(
+                model=model_id,
+                contents=prompt,
+                config={"response_mime_type": "application/json"},
+            )
+            raw_text = (response.text or "").strip()
+            print(f"🤖 [Discovery] Gemini response: {raw_text}")
+            try:
+                parsed = json.loads(raw_text)
+            except json.JSONDecodeError:
+                json_match = re.search(r'\[[\s\S]*\]', raw_text)
+                parsed = json.loads(json_match.group(0)) if json_match else None
+
+            if isinstance(parsed, list):
+                new_absences = parsed
+            else:
+                print("⚠️ [Discovery] Gemini returned unexpected non-list JSON; falling back.")
+        except Exception as e:
+            print(f"❌ AI Discovery failed: {e}")
+    else:
+        print("⚠️ [Discovery] GEMINI_API_KEY not set; skipping AI call.")
+
+    if new_absences is None:
+        new_absences = parse_absences_fallback(messages, ledger)
+
+    if not new_absences:
+        print("ℹ️ [Discovery] No new absences detected.")
+        return
 
     try:
-        response = ai_client.models.generate_content(model=model_id, contents=prompt)
-        json_match = re.search(r'\[.*\]', response.text, re.DOTALL)
-        if not json_match: return
-        new_absences = json.loads(json_match.group(0))
-        if not new_absences: return
-
         cal_service = get_calendar_service()
         for abs_info in new_absences:
-            name = abs_info['name']
-            event_title = f"Away: {name}" + (" (Sublet)" if abs_info['sublet'] else "")
-            time_min = f"{abs_info['start']}T00:00:00Z"
-            time_max = f"{abs_info['end']}T23:59:59Z"
-            existing = cal_service.events().list(calendarId=calendar_id, q=event_title, timeMin=time_min, timeMax=time_max).execute()
-            if not existing.get('items'):
-                print(f"📅 [Calendar] Creating: {event_title}")
-                event_body = {'summary': event_title, 'start': {'date': abs_info['start']}, 'end': {'date': abs_info['end']}}
+            name = (abs_info.get("name") or "").strip()
+            start_s = abs_info.get("start")
+            end_s = abs_info.get("end")
+            if not name or not start_s or not end_s:
+                continue
+            try:
+                s_date = datetime.date.fromisoformat(str(start_s)[:10])
+                e_date = datetime.date.fromisoformat(str(end_s)[:10])
+            except ValueError:
+                print(f"⚠️ [Discovery] Skipping invalid dates for {name}: {start_s} -> {end_s}")
+                continue
+            if e_date <= s_date:
+                e_date = s_date + datetime.timedelta(days=1)
+
+            start_s, end_s = s_date.isoformat(), e_date.isoformat()
+            event_title = f"Away: {name}" + (" (Sublet)" if abs_info.get("sublet") else "")
+            time_min = f"{start_s}T00:00:00Z"
+            time_max = f"{end_s}T23:59:59Z"
+            existing = cal_service.events().list(
+                calendarId=calendar_id, q=event_title, timeMin=time_min, timeMax=time_max
+            ).execute()
+            if not existing.get("items"):
+                print(f"📅 [Calendar] Creating: {event_title} ({start_s} to {end_s})")
+                event_body = {"summary": event_title, "start": {"date": start_s}, "end": {"date": end_s}}
                 cal_service.events().insert(calendarId=calendar_id, body=event_body).execute()
+
+                reply_ts = abs_info.get("thread_ts")
+                if reply_ts:
+                    try:
+                        client.chat_postMessage(
+                            channel=CHANNEL_ID,
+                            thread_ts=reply_ts,
+                            text=f"📅 Noted! Added *{event_title}* ({start_s} to {end_s}) to the calendar.",
+                        )
+                    except Exception as e:
+                        print(f"⚠️ [Discovery] Could not post Slack confirmation: {e}")
+            else:
+                print(f"ℹ️ [Calendar] Already exists: {event_title} ({start_s} to {end_s})")
     except Exception as e:
-        print(f"❌ AI Discovery failed: {e}")
+        print(f"❌ Calendar sync failed during absence discovery: {e}")
 
 def get_away_status(ledger, week_start, week_end):
     """Checks Calendar for overlaps with the chore week."""
